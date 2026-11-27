@@ -1,6 +1,7 @@
 package qupath.ext.bentofx;
 
 import javafx.application.Platform;
+import javafx.collections.ListChangeListener;
 import javafx.beans.InvalidationListener;
 import javafx.beans.WeakInvalidationListener;
 import javafx.beans.value.ChangeListener;
@@ -82,6 +83,26 @@ public class BentoMenuInterceptor {
 
     private boolean disposed;
 
+    /** True while this class itself creates a viewer, so that {@link #viewerListListener} leaves that one alone. */
+    private boolean creatingViewer;
+
+    /**
+     * Viewers created by anyone else (a script or another extension calling ViewerManager.addColumn, addRow,
+     * setGridSize...) are added to QuPath's own viewer grid, which is no longer shown. Like the analysis tabs that
+     * scripts add to QuPath's TabPane, they are picked up here and shown in the BentoFX layout instead.
+     */
+    private final ListChangeListener<QuPathViewer> viewerListListener = change -> {
+        while (change.next()) {
+            if (!change.wasAdded() || creatingViewer || disposed)
+                continue;
+            for (QuPathViewer viewer : change.getAddedSubList()) {
+                // The list changes while QuPath is still creating the viewer: it has not put it in its grid yet,
+                // and would take it back from us if we moved it now. So wait until it is done.
+                Platform.runLater(() -> adoptForeignViewer(viewer));
+            }
+        }
+    };
+
     private final ChangeListener<QuPathViewer> activeViewerListener =
             (obs, oldViewer, newViewer) -> showViewerTab(newViewer);
 
@@ -91,6 +112,7 @@ public class BentoMenuInterceptor {
         this.defaultViewerLeaf = defaultViewerLeaf;
 
         QuPathGUI.getInstance().getViewerManager().activeViewerProperty().addListener(activeViewerListener);
+        QuPathGUI.getInstance().getViewerManager().getAllViewers().addListener(viewerListListener);
         rebindMenuBar();
     }
 
@@ -688,14 +710,21 @@ public class BentoMenuInterceptor {
         if (newViewer == null)
             return;
         registerViewer(newViewer);
-    
+        splitBentoViewer(targetViewer, newViewer, splitOrientation);
+    }
+
+    /**
+     * Show a viewer that already exists in a new split next to {@code targetViewer}, and make it the active one.
+     * If the target is not in the layout, the new viewer becomes a tab of the default viewer leaf.
+     */
+    private void splitBentoViewer(QuPathViewer targetViewer, QuPathViewer newViewer, Orientation splitOrientation) {
         logTree("before split");
 
         // 2. Create its BentoFX Dockable
         Dockable newDockable = newViewerDockable(newViewer);
     
         // 3. Find the leaf containing the calling viewer
-        LeafMatch match = findLeafAndParent(rootBranch, targetViewer.getView());
+        LeafMatch match = targetViewer == null ? null : findLeafAndParent(rootBranch, targetViewer.getView());
         if (match == null) {
             logger.warn("Could not find BentoFX leaf for viewer {}", targetViewer);
             defaultViewerLeaf.addDockables(newDockable);
@@ -728,15 +757,34 @@ public class BentoMenuInterceptor {
         QuPathGUI.getInstance().getViewerManager().setActiveViewer(newViewer);
     }
 
+    /**
+     * Show a viewer that QuPath created for someone else (see {@link #viewerListListener}) as a split to the right
+     * of the active viewer: QuPath cannot say which viewer the caller meant, and "add column" is by far the most
+     * common reason for a viewer to appear. Viewers that are already shown, or that are gone, are left alone.
+     */
+    private void adoptForeignViewer(QuPathViewer viewer) {
+        if (disposed || viewer == null || dockableFor(viewer) != null)
+            return;
+        ViewerManager vm = QuPathGUI.getInstance().getViewerManager();
+        if (!vm.getAllViewers().contains(viewer))
+            return;
+        logger.debug("Showing the viewer that was added to QuPath's own grid");
+        registerViewer(viewer);
+        splitBentoViewer(vm.getActiveViewer(), viewer, Orientation.HORIZONTAL);
+    }
+
     private QuPathViewer createRegisteredViewer() {
         ViewerManager viewerManager = QuPathGUI.getInstance().getViewerManager();
         try {
             Method createMethod = ViewerManager.class.getDeclaredMethod("createViewer");
             createMethod.setAccessible(true);
+            creatingViewer = true;
             return (QuPathViewer) createMethod.invoke(viewerManager);
         } catch (Exception e) {
             logger.error("Failed to create new viewer via ViewerManager reflection", e);
             return null;
+        } finally {
+            creatingViewer = false;
         }
     }
 
@@ -767,6 +815,7 @@ public class BentoMenuInterceptor {
     public void dispose() {
         disposed = true;
         QuPathGUI.getInstance().getViewerManager().activeViewerProperty().removeListener(activeViewerListener);
+        QuPathGUI.getInstance().getViewerManager().getAllViewers().removeListener(viewerListListener);
         originalActions.values().forEach(items -> items.forEach((item, handler) -> item.setOnAction(handler)));
         originalActions.clear();
         menuBarOriginals.forEach((item, handler) -> item.setOnAction(handler));
